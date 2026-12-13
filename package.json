@@ -1,0 +1,14 @@
+{
+  "description": "Pawx Chat push + call tokens: sender phone calls /notify (data-only FCM), call screen calls /call-token (LiveKit token signed server-side). Zero dependencies.",
+  "engines": {
+    "node": ">=18"
+  },
+  "main": "server.js",
+  "name": "pawx-push-server",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test.js && node token-test.js && node bots-test.js && node call-notify-test.js && node account-delete-test.js"
+  },
+  "version": "1.1.0"
+}
