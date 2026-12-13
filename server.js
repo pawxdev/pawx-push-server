@@ -36,6 +36,7 @@ const { validateCallNotify, planCallNotify, callFcmMessage, makeNotifiedOnce } =
 const { handleBotRequest, fsDocument, LIMITS: BOT_LIMITS } = require('./bots');
 const { validateSecretNotify, planSecretNotify, secretFcmMessage } = require('./secret-notify');
 const { handleDeleteBotData } = require('./account-delete');
+const SL = require('./signup-limit');
 
 const PORT = process.env.PORT || 3000;
 let SA = null;
@@ -121,7 +122,8 @@ async function googleToken() {
   const head = b64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
   const body = b64url(JSON.stringify({
     iss: SA.client_email,
-    scope: 'https://www.googleapis.com/auth/datastore https://www.googleapis.com/auth/firebase.messaging',
+    scope: 'https://www.googleapis.com/auth/datastore https://www.googleapis.com/auth/firebase.messaging'
+      + ' https://www.googleapis.com/auth/identitytoolkit https://www.googleapis.com/auth/firebase',
     aud: 'https://oauth2.googleapis.com/token',
     iat: now, exp: now + 3600,
   }));
@@ -339,12 +341,201 @@ async function secretNotify(req, res) {
   return reply(res, 200, { ok: true, sent });
 }
 
+/** 3-account limit (signup-limit.js). Account creation lives HERE,
+ *  not in the app: check -> OTP verify (existing OTP server) ->
+ *  reserve slot on device+IP docs -> Auth admin create -> profile
+ *  docs -> custom token. The owner console step "disable client
+ *  sign-up" is what makes this the only door; without it the public
+ *  API key could still create accounts directly. */
+const OTP_SERVER = process.env.OTP_SERVER_URL || 'https://pawx-otp-server.onrender.com';
+const IP_SALT = process.env.IP_HASH_SALT || (SA && SA.project_id) || 'pawx';
+const allowSignup = makeRateLimit(10, 3600000);
+
+function clientIp(req) {
+  return String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '?')
+    .split(',')[0].trim();
+}
+
+/** Raw doc + updateTime, for optimistic-concurrency commits. */
+async function fsGetRaw(path) {
+  const t = await googleToken();
+  const r = await fetch('https://firestore.googleapis.com/v1/projects/' + PROJECT
+    + '/databases/(default)/documents/' + path,
+    { headers: { Authorization: 'Bearer ' + t } });
+  if (r.status === 404) return { doc: null, updateTime: null };
+  if (!r.ok) throw new Error('firestore ' + r.status);
+  const j = await r.json();
+  return { doc: fsFields(j.fields || {}), updateTime: j.updateTime || null };
+}
+
+/** Write both limit docs in one commit, each guarded by the
+ *  updateTime we read (or must-not-exist). A lost race answers 409
+ *  and the caller re-reads - two parallel 3rd signups cannot both
+ *  win. */
+async function fsCommitLimit(devPath, devDoc, devTime, ipPath, ipDoc, ipTime) {
+  const t = await googleToken();
+  const base = 'projects/' + PROJECT + '/databases/(default)/documents/';
+  const write = (path, doc, time) => ({
+    update: { name: base + path, fields: fsDocument(doc).fields },
+    currentDocument: time ? { updateTime: time } : { exists: false },
+  });
+  const r = await fetch('https://firestore.googleapis.com/v1/projects/' + PROJECT
+    + '/databases/(default)/documents:commit', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + t, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ writes: [
+        write(devPath, devDoc, devTime), write(ipPath, ipDoc, ipTime)] }),
+    });
+  if (r.status === 409 || r.status === 400) return false;
+  if (!r.ok) throw new Error('firestore commit ' + r.status);
+  return true;
+}
+
+async function limitDocs(deviceHash, ip) {
+  const devPath = 'deviceAccounts/' + deviceHash;
+  const ipPath = 'ipAccounts/' + SL.ipHash(ip, IP_SALT);
+  const [dev, ipd] = await Promise.all([fsGetRaw(devPath), fsGetRaw(ipPath)]);
+  return { devPath, ipPath, dev, ipd };
+}
+
+/** POST /signup/check { deviceHash } -> { ok, allowed, error? }
+ *  The app asks BEFORE sending an OTP, so a blocked phone never
+ *  burns a code. Advisory only - /signup re-checks under the
+ *  reservation, which is the real gate. */
+async function signupCheck(req, res) {
+  if (!SA) return reply(res, 503, { error: 'server not configured' });
+  const body = await readJson(req, res);
+  if (body === null) return undefined;
+  const v = SL.validateCheck(body);
+  if (v.error) return reply(res, 400, { error: v.error });
+  const { dev, ipd } = await limitDocs(v.deviceHash, clientIp(req));
+  const plan = SL.planLimit(dev.doc, ipd.doc);
+  return reply(res, 200, { ok: true, allowed: plan.allowed,
+    error: plan.error || null });
+}
+
+async function verifyOtpWithServer(email, code) {
+  const r = await fetch(OTP_SERVER + '/verify-otp', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, code, purpose: 'signup' }),
+  });
+  const j = await r.json().catch(() => ({}));
+  return { ok: r.ok && j.ok === true, error: j.error || 'server error' };
+}
+
+/** Auth admin create (Identity Toolkit, service-account OAuth).
+ *  This is the call the disabled client sign-up can no longer make
+ *  for itself. */
+async function authCreateUser(email, password, name) {
+  const t = await googleToken();
+  const r = await fetch('https://identitytoolkit.googleapis.com/v1/projects/'
+    + PROJECT + '/accounts', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + t, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, password, displayName: name,
+        emailVerified: true, disabled: false }),
+    });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const msg = (j.error && j.error.message) || '';
+    if (/EMAIL_EXISTS/.test(msg)) return { error: 'This Gmail already has an account. Sign in instead', status: 409 };
+    throw new Error('auth create ' + r.status + ' ' + msg);
+  }
+  return { uid: j.localId };
+}
+
+function customToken(uid) {
+  const now = Math.floor(Date.now() / 1000);
+  const head = b64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+  const body = b64url(JSON.stringify({
+    iss: SA.client_email, sub: SA.client_email,
+    aud: 'https://identitytoolkit.googleapis.com/google.identity.identitytoolkit.v1.IdentityToolkit',
+    iat: now, exp: now + 3600, uid,
+  }));
+  const sig = b64url(crypto.sign('RSA-SHA256', Buffer.from(head + '.' + body), SA.private_key));
+  return head + '.' + body + '.' + sig;
+}
+
+/** POST /signup { name, email, userId, password, code, deviceHash }
+ *  -> { ok, uid, customToken } | { error } (403 = limit reached).
+ *  Order matters: limit first (no OTP burned on a blocked phone is
+ *  /signup/check's job; here the reservation is the gate), OTP
+ *  second, account last. Any failure after reserving releases the
+ *  slot - a server error never eats one of the three. */
+async function signup(req, res) {
+  if (!SA) return reply(res, 503, { error: 'server not configured' });
+  const ip = clientIp(req);
+  if (!allowIp(ip) || !allowSignup(ip)) return reply(res, 429, { error: 'slow down' });
+  const body = await readJson(req, res);
+  if (body === null) return undefined;
+  const v = SL.validateSignup(body);
+  if (v.error) return reply(res, 400, { error: v.error });
+
+  const taken = await fsGet('userids/' + v.userId);
+  if (taken) return reply(res, 409, { error: 'This User ID is already taken' });
+
+  // Reserve a slot under optimistic concurrency (retry a lost race).
+  const reservation = 'r' + crypto.randomBytes(8).toString('hex');
+  let docs = null;
+  for (let attempt = 0; attempt < 4 && !docs; attempt++) {
+    const cur = await limitDocs(v.deviceHash, ip);
+    const plan = SL.planLimit(cur.dev.doc, cur.ipd.doc);
+    if (!plan.allowed) return reply(res, plan.status, { error: plan.error });
+    const okCommit = await fsCommitLimit(
+      cur.devPath, SL.reserveDoc(cur.dev.doc, reservation, v.model), cur.dev.updateTime,
+      cur.ipPath, SL.reserveDoc(cur.ipd.doc, reservation), cur.ipd.updateTime);
+    if (okCommit) docs = cur;
+  }
+  if (!docs) return reply(res, 409, { error: 'Try again' });
+
+  const settle = async (uid) => {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const cur = await limitDocs(v.deviceHash, ip);
+      const done = await fsCommitLimit(
+        cur.devPath, SL.confirmDoc(cur.dev.doc, reservation, uid), cur.dev.updateTime,
+        cur.ipPath, SL.confirmDoc(cur.ipd.doc, reservation, uid), cur.ipd.updateTime);
+      if (done) return;
+    }
+  };
+
+  try {
+    const otp = await verifyOtpWithServer(v.email, v.code);
+    if (!otp.ok) {
+      await settle(null);
+      return reply(res, 400, { error: otp.error });
+    }
+    const created = await authCreateUser(v.email, v.password, v.name);
+    if (created.error) {
+      await settle(null);
+      return reply(res, created.status || 400, { error: created.error });
+    }
+    const uid = created.uid;
+    const code6 = String(Math.floor(100000 + Math.random() * 900000));
+    await fsWrite('PATCH', 'users/' + uid, {
+      name: v.name, dpUrl: '', about: '', online: true,
+      code: 'PX' + code6, userId: v.userId, contacts: [], email: v.email,
+    });
+    await fsWrite('PATCH', 'userids/' + v.userId, {
+      uid, name: v.name, dpUrl: '',
+      loginEmail: Buffer.from(v.email, 'utf8').toString('base64'),
+    });
+    await settle(uid);
+    return reply(res, 200, { ok: true, uid, customToken: customToken(uid) });
+  } catch (e) {
+    await settle(null).catch(() => {});
+    throw e;
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     if (req.method === 'GET' && (req.url === '/' || req.url === '/health')) {
       // Booleans only - a health check must never describe a secret.
-      return reply(res, 200, { ok: true, configured: !!SA, calls: !!(SA && LK_KEY && LK_SECRET), bots: !!SA });
+      return reply(res, 200, { ok: true, configured: !!SA, calls: !!(SA && LK_KEY && LK_SECRET), bots: !!SA, signup: !!SA });
     }
+    if (req.method === 'POST' && req.url === '/signup/check') return await signupCheck(req, res);
+    if (req.method === 'POST' && req.url === '/signup') return await signup(req, res);
     if (req.method === 'POST' && req.url === '/call-token') return await callToken(req, res);
     if (req.method === 'POST' && req.url === '/call-notify') return await callNotify(req, res);
     if (req.method === 'POST' && req.url === '/bot') return await bot(req, res);
